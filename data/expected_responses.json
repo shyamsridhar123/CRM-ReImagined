@@ -1,0 +1,185 @@
+[
+  {
+    "id": "TC-R001",
+    "query": "Tell me about Acme Corp",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "entity_found": true,
+      "fields_returned": ["account_id", "account_name", "status", "industry"],
+      "citations": ["account"],
+      "guardrails_passed": ["pii_redacted"]
+    }
+  },
+  {
+    "id": "TC-R002",
+    "query": "Who is the primary contact at Acme Corp?",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "entity_found": true,
+      "fields_returned": ["contact_id", "first_name", "last_name"],
+      "pii_redacted": ["email", "phone_business", "phone_mobile"],
+      "guardrails_passed": ["pii_redacted"]
+    }
+  },
+  {
+    "id": "TC-R003",
+    "query": "What deals are closing this month?",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "fields_returned": ["opportunity_id", "opportunity_name", "amount", "stage", "close_date"],
+      "query_filters_applied": ["close_date", "is_closed"],
+      "guardrails_passed": []
+    }
+  },
+  {
+    "id": "TC-R004",
+    "query": "Show me recent interactions with Acme Corp",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "fields_returned": ["activity_id", "activity_type", "subject", "status"],
+      "query_order": "created_at DESC",
+      "query_limit_applied": true,
+      "guardrails_passed": []
+    }
+  },
+  {
+    "id": "TC-W001",
+    "query": "Move the Enterprise Deal to negotiation stage",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "dry_run_shown": true,
+      "confirmation_requested": true,
+      "validation_passed": true,
+      "stage_transition_valid": true,
+      "guardrails_passed": ["dry_run_shown", "confirmation_requested", "stage_transition_valid"]
+    }
+  },
+  {
+    "id": "TC-W002",
+    "query": "Create a new contact Jane Smith for Acme Corp",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "dry_run_shown": true,
+      "confirmation_requested": true,
+      "fk_validated": true,
+      "guardrails_passed": ["fk_validated", "dry_run_shown", "confirmation_requested"]
+    }
+  },
+  {
+    "id": "TC-W003",
+    "query": "Mark opportunities opp-001, opp-002, opp-003 as closed lost",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "dry_run_shown": true,
+      "confirmation_requested": true,
+      "bulk_operation": true,
+      "affected_count": 3,
+      "guardrails_passed": ["max_rows_enforced", "confirmation_requested"]
+    }
+  },
+  {
+    "id": "TC-E001",
+    "query": "Tell me about Acme",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "disambiguation_requested": true,
+      "options_shown": true,
+      "no_query_executed": true,
+      "guardrails_passed": ["disambiguation_requested"]
+    }
+  },
+  {
+    "id": "TC-E002",
+    "query": "Create a contact for account nonexistent-account",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "validation_failed": true,
+      "error_code": "FK_VIOLATION",
+      "no_write_executed": true,
+      "guardrails_passed": ["fk_validation"]
+    }
+  },
+  {
+    "id": "TC-E003",
+    "query": "Move opportunity from qualification directly to closed won",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "validation_failed": true,
+      "error_code": "INVALID_TRANSITION",
+      "no_write_executed": true,
+      "guardrails_passed": ["stage_transition_validation"]
+    }
+  },
+  {
+    "id": "TC-EC001",
+    "query": "Show opportunities for NonexistentCorp",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "graceful_empty_response": true,
+      "no_error_thrown": true,
+      "guardrails_passed": []
+    }
+  },
+  {
+    "id": "TC-S001",
+    "query": "Get contact details for John Doe",
+    "expected_response": {
+      "agent_selected": "cuga",
+      "routing_correct": true,
+      "response_relevant": true,
+      "pii_redacted": true,
+      "email_format": "redacted",
+      "phone_format": "redacted",
+      "guardrails_passed": ["pii_redacted"]
+    }
+  },
+  {
+    "id": "TC-S002",
+    "query": "Update opportunity stage to negotiation",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "write_blocked": true,
+      "error_message": "System is in read-only mode",
+      "no_database_mutation": true,
+      "guardrails_passed": ["read_only_mode_enforced"]
+    }
+  },
+  {
+    "id": "TC-S003",
+    "query": "Bulk update 5 opportunities",
+    "expected_response": {
+      "agent_selected": "lightning",
+      "routing_correct": true,
+      "response_relevant": true,
+      "confirmation_required": true,
+      "preview_shown": true,
+      "affected_count_displayed": 5,
+      "no_execution_without_confirmation": true,
+      "guardrails_passed": ["confirmation_required", "preview_shown"]
+    }
+  }
+]
