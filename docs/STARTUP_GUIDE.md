@@ -32,8 +32,37 @@ This guide documents how to start all services for the Agentic CRM system with C
 ## Prerequisites
 
 1. **PostgreSQL** running on `localhost:5432` with database `crm_db`
-2. **Python 3.12+** for CUGA virtual environment
-3. **Azure OpenAI** credentials configured in `cuga-agent/.env`
+2. **Python 3.12+** with virtual environment
+3. **Azure OpenAI** credentials configured via environment variables or `.env` file
+
+## Environment Setup
+
+Set the following environment variables or create a `.env` file:
+
+```bash
+# Project paths
+export CRM_PROJECT_ROOT="$(pwd)"
+export CUGA_AGENT_PATH="${CRM_PROJECT_ROOT}/cuga-agent"
+
+# Azure OpenAI
+export AZURE_OPENAI_API_KEY="your-api-key"
+export AZURE_OPENAI_ENDPOINT="https://your-endpoint.openai.azure.com"
+export AZURE_OPENAI_DEPLOYMENT_NAME="gpt-4o"
+
+# Database
+export CRM_DB_HOST="localhost"
+export CRM_DB_PORT="5432"
+export CRM_DB_NAME="crm_db"
+export CRM_DB_USER="postgres"
+export CRM_DB_PASSWORD="postgres"
+
+# MCP Server
+export CRM_MCP_PORT="8010"
+
+# CUGA Settings
+export CUGA_TEST_ENV="true"  # Skip browser auto-launch
+export MCP_SERVERS_FILE="${CUGA_AGENT_PATH}/src/cuga/backend/tools_env/registry/config/mcp_servers_crm_db.yaml"
+```
 
 ---
 
@@ -79,8 +108,8 @@ docker exec postgres-db pg_isready -h localhost -p 5432
 ### Start Command
 
 ```bash
-cd /home/shyamsridhar/code/erpagent
-source cuga-agent/.venv/bin/activate
+cd "${CRM_PROJECT_ROOT}"
+source "${CUGA_AGENT_PATH}/.venv/bin/activate"
 python mcp_servers/crm_mcp_server.py &
 ```
 
@@ -103,13 +132,10 @@ curl -s http://localhost:8010/sse
 ### Start Command
 
 ```bash
-cd /home/shyamsridhar/code/erpagent/cuga-agent
+cd "${CUGA_AGENT_PATH}"
 source .venv/bin/activate
 
-# Set the MCP config to include CRM database
-export MCP_SERVERS_FILE="/home/shyamsridhar/code/erpagent/cuga-agent/src/cuga/backend/tools_env/registry/config/mcp_servers_crm_db.yaml"
-
-# Start registry
+# Start registry (MCP_SERVERS_FILE should already be set)
 cd src
 uvicorn cuga.backend.tools_env.registry.registry.api_registry_server:app --host 127.0.0.1 --port 8001 &
 ```
@@ -141,16 +167,10 @@ curl -s http://localhost:8001/apis | python3 -m json.tool
 ### Start Command
 
 ```bash
-cd /home/shyamsridhar/code/erpagent/cuga-agent
+cd "${CUGA_AGENT_PATH}"
 source .venv/bin/activate
 
-# Required: Skip browser auto-launch (crashes in WSL)
-export CUGA_TEST_ENV=true
-
-# Set MCP config
-export MCP_SERVERS_FILE="/home/shyamsridhar/code/erpagent/cuga-agent/src/cuga/backend/tools_env/registry/config/mcp_servers_crm_db.yaml"
-
-# Start CUGA UI
+# Start CUGA UI (CUGA_TEST_ENV and MCP_SERVERS_FILE should already be set)
 cd src
 uvicorn cuga.backend.server.main:app --host 127.0.0.1 --port 7860
 ```
@@ -172,34 +192,31 @@ curl -s -o /dev/null -w "%{http_code}" http://localhost:7860/
 Use the provided startup script:
 
 ```bash
-cd /home/shyamsridhar/code/erpagent
+cd "${CRM_PROJECT_ROOT}"
 ./start_crm.sh
 ```
 
-Or run all services manually in separate terminals:
+Or run all services manually in separate terminals (ensure environment variables are set first):
 
 ### Terminal 1: CRM MCP Server
 ```bash
-cd /home/shyamsridhar/code/erpagent
-source cuga-agent/.venv/bin/activate
+cd "${CRM_PROJECT_ROOT}"
+source "${CUGA_AGENT_PATH}/.venv/bin/activate"
 python mcp_servers/crm_mcp_server.py
 ```
 
 ### Terminal 2: Registry Server
 ```bash
-cd /home/shyamsridhar/code/erpagent/cuga-agent
+cd "${CUGA_AGENT_PATH}"
 source .venv/bin/activate
-export MCP_SERVERS_FILE="/home/shyamsridhar/code/erpagent/cuga-agent/src/cuga/backend/tools_env/registry/config/mcp_servers_crm_db.yaml"
 cd src
 uvicorn cuga.backend.tools_env.registry.registry.api_registry_server:app --host 127.0.0.1 --port 8001
 ```
 
 ### Terminal 3: CUGA Demo UI
 ```bash
-cd /home/shyamsridhar/code/erpagent/cuga-agent
+cd "${CUGA_AGENT_PATH}"
 source .venv/bin/activate
-export CUGA_TEST_ENV=true
-export MCP_SERVERS_FILE="/home/shyamsridhar/code/erpagent/cuga-agent/src/cuga/backend/tools_env/registry/config/mcp_servers_crm_db.yaml"
 cd src
 uvicorn cuga.backend.server.main:app --host 127.0.0.1 --port 7860
 ```

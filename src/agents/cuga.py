@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 from ..tools.database import get_db_tools, QueryResult
 from ..tools.redaction import redact_pii
-from ..config import load_config
+from ..config import get_config
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ class CUGAAgent:
         self.mode = ReasoningMode(mode) if isinstance(mode, str) else mode
         self.redaction_level = redaction_level
         self.max_results = max_results
-        self._config = load_config()
+        self._config = get_config()
         self._db = None
     
     async def _get_db(self):
@@ -618,7 +618,7 @@ def get_cuga_agent(mode: str = "balanced") -> CUGAAgent:
     """Get or create CUGA agent singleton."""
     global _cuga_agent
     if _cuga_agent is None:
-        config = load_config()
+        config = get_config()
         _cuga_agent = CUGAAgent(
             mode=config.cuga.mode,
             redaction_level="medium",

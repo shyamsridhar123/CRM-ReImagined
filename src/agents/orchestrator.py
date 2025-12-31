@@ -36,12 +36,12 @@ from .cuga import get_cuga_agent, CUGAResponse
 from .lightning import get_lightning_agent, LightningPayload, ActionType
 from ..skills.loader import get_skill_for_operation
 from ..utils import run_sync
-from ..config import load_config
+from ..config import get_config
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-_config = load_config()
+_config = get_config()
 
 
 # =============================================================================
@@ -182,14 +182,33 @@ def cuga_node(state: CRMState) -> CRMState:
             state.user_context["proposed_actions"] = [
                 a.to_dict() for a in response.proposed_actions
             ]
-        
-    except Exception as e:
-        logger.error(f"CUGA error: {e}")
-        state.agent_response = f"Error processing query: {str(e)}"
+    
+    except ConnectionError as e:
+        logger.error(f"CUGA database connection error: {e}", exc_info=True)
+        state.agent_response = "Unable to connect to the database. Please try again later."
         state.execution_steps.append({
             "node": "cuga",
             "status": "error",
-            "error": str(e),
+            "error": "database_connection_error",
+            "details": str(e),
+        })
+    except ValueError as e:
+        logger.error(f"CUGA validation error: {e}", exc_info=True)
+        state.agent_response = f"Invalid query: {str(e)}"
+        state.execution_steps.append({
+            "node": "cuga",
+            "status": "error",
+            "error": "validation_error",
+            "details": str(e),
+        })
+    except Exception as e:
+        logger.error(f"CUGA unexpected error: {e}", exc_info=True)
+        state.agent_response = "An unexpected error occurred while processing your query."
+        state.execution_steps.append({
+            "node": "cuga",
+            "status": "error",
+            "error": "unexpected_error",
+            "details": str(e),
         })
     
     # Guardrails
@@ -313,23 +332,68 @@ def lightning_node(state: CRMState) -> CRMState:
             state.guardrails_applied.extend(["dry_run_shown", "confirmation_requested", "validation_checked"])
             state.requires_confirmation = True
         
-    except Exception as e:
-        logger.error(f"Lightning error: {e}")
+    except ConnectionError as e:
+        logger.error(f"Lightning database connection error: {e}", exc_info=True)
+        error_msg = "Unable to connect to the database for write operation."
         if isinstance(state, dict):
-            state["agent_response"] = f"Error processing write operation: {str(e)}"
+            state["agent_response"] = error_msg
             state["validation_passed"] = False
             state.setdefault("execution_steps", []).append({
                 "node": "lightning",
                 "status": "error",
-                "error": str(e),
+                "error": "database_connection_error",
+                "details": str(e),
             })
         else:
-            state.agent_response = f"Error processing write operation: {str(e)}"
+            state.agent_response = error_msg
             state.validation_passed = False
             state.execution_steps.append({
                 "node": "lightning",
                 "status": "error",
-                "error": str(e),
+                "error": "database_connection_error",
+                "details": str(e),
+            })
+    except ValueError as e:
+        logger.error(f"Lightning validation error: {e}", exc_info=True)
+        error_msg = f"Validation failed: {str(e)}"
+        if isinstance(state, dict):
+            state["agent_response"] = error_msg
+            state["validation_passed"] = False
+            state.setdefault("execution_steps", []).append({
+                "node": "lightning",
+                "status": "error",
+                "error": "validation_error",
+                "details": str(e),
+            })
+        else:
+            state.agent_response = error_msg
+            state.validation_passed = False
+            state.execution_steps.append({
+                "node": "lightning",
+                "status": "error",
+                "error": "validation_error",
+                "details": str(e),
+            })
+    except Exception as e:
+        logger.error(f"Lightning unexpected error: {e}", exc_info=True)
+        error_msg = "An unexpected error occurred during write operation."
+        if isinstance(state, dict):
+            state["agent_response"] = error_msg
+            state["validation_passed"] = False
+            state.setdefault("execution_steps", []).append({
+                "node": "lightning",
+                "status": "error",
+                "error": "unexpected_error",
+                "details": str(e),
+            })
+        else:
+            state.agent_response = error_msg
+            state.validation_passed = False
+            state.execution_steps.append({
+                "node": "lightning",
+                "status": "error",
+                "error": "unexpected_error",
+                "details": str(e),
             })
     
     return state
