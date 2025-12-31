@@ -26,12 +26,43 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+async def get_sample_account():
+    """Get a sample account from the database dynamically."""
+    db = await get_db_tools()
+    accounts = await db.fetch_entities(
+        entity_type="accounts",
+        limit=1,
+        order_by="created_at",
+    )
+    return accounts.rows[0] if accounts.rows else None
+
+
+async def get_sample_opportunity():
+    """Get a sample opportunity from the database dynamically."""
+    db = await get_db_tools()
+    opportunities = await db.fetch_entities(
+        entity_type="opportunities",
+        limit=1,
+        order_by="created_at",
+    )
+    return opportunities.rows[0] if opportunities.rows else None
+
+
 async def demo_cuga_read_operation():
     """
     Demo: CUGA agent handling a read query.
     
-    Example user intent: "Show me all opportunities for Contoso"
+    Dynamically fetches a sample account and queries its opportunities.
     """
+    # Get a sample account first
+    sample_account = await get_sample_account()
+    if not sample_account:
+        logger.warning("No accounts found in database for demo")
+        return None
+    
+    account_name = sample_account.get("account_name", "Unknown")
+    account_id = sample_account.get("account_id")
+    
     with trace_crm_operation(
         operation_name="fetch_account_opportunities",
         agent="cuga",
@@ -41,73 +72,89 @@ async def demo_cuga_read_operation():
     ) as span:
         db = await get_db_tools()
         
-        # First, find the account
-        accounts = await db.fetch_entities(
-            entity_type="accounts",
-            filters={"name": "Contoso"},
-            limit=1,
-        )
-        
-        if accounts.row_count == 0:
-            span.set_attribute("crm.account_found", False)
-            logger.info("Account 'Contoso' not found")
-            return None
-        
-        account = accounts.rows[0]
-        account_id = account.get("account_id")
         span.set_attribute("crm.account_found", True)
         span.set_attribute("crm.entity_id", str(account_id))
+        span.set_attribute("crm.account_name", account_name)
         
         # Get related opportunities
-        opportunities = await db.get_related_entities(
-            entity_type="accounts",
-            entity_id=account_id,
-            relationship="opportunities",
-        )
-        
-        span.set_attribute("crm.result_count", opportunities.row_count)
-        
-        logger.info(
-            f"CUGA: Found {opportunities.row_count} opportunities for Contoso",
-            extra={"redacted": redact_for_logging(opportunities.rows)},
-        )
-        
-        return opportunities
+        try:
+            opportunities = await db.get_related_entities(
+                entity_type="accounts",
+                entity_id=account_id,
+                relationship="opportunities",
+            )
+            
+            span.set_attribute("crm.result_count", opportunities.row_count)
+            
+            logger.info(
+                f"CUGA: Found {opportunities.row_count} opportunities for {account_name}",
+                extra={"redacted": redact_for_logging(opportunities.rows[:3])},  # Limit for logging
+            )
+            
+            return opportunities
+        except ValueError as e:
+            logger.info(f"No opportunities relationship defined for accounts: {e}")
+            # Fallback: direct query
+            opportunities = await db.fetch_entities(
+                entity_type="opportunities",
+                filters={"account_id": str(account_id)},
+                limit=10,
+            )
+            span.set_attribute("crm.result_count", opportunities.row_count)
+            logger.info(f"CUGA: Found {opportunities.row_count} opportunities via direct query")
+            return opportunities
 
 
 async def demo_lightning_write_operation():
     """
     Demo: Lightning agent handling a write operation.
     
-    Example user intent: "Update the opportunity stage to 'Proposal Sent'"
+    Dynamically fetches a sample opportunity and previews an update.
     """
+    sample_opp = await get_sample_opportunity()
+    if not sample_opp:
+        logger.warning("No opportunities found in database for demo")
+        return None
+    
+    opp_id = str(sample_opp.get("opportunity_id"))
+    opp_name = sample_opp.get("opportunity_name", "Unknown")
+    current_stage = sample_opp.get("stage", "Unknown")
+    
     with trace_crm_operation(
         operation_name="update_opportunity_stage",
         agent="lightning",
         entity_type="opportunity",
-        entity_id="opp-demo-123",
+        entity_id=opp_id,
         action="update",
         attributes={"crm.dry_run": True},
     ) as span:
         db = await get_db_tools()
         
+        # Determine next stage (just for demo - cycle through stages)
+        next_stage = "Proposal" if current_stage != "Proposal" else "Negotiation"
+        
+        logger.info(f"Lightning DRY-RUN: Previewing update for '{opp_name}'")
+        logger.info(f"  Current stage: {current_stage}")
+        logger.info(f"  Proposed stage: {next_stage}")
+        
         # Dry-run update (preview mode)
         result = await db.update_entity(
             entity_type="opportunities",
-            entity_id="opp-demo-123",
+            entity_id=opp_id,
             changes={
-                "stage": "Proposal Sent",
-                "next_action": "Follow up in 3 days",
+                "stage": next_stage,
+                "next_step": "Follow up in 3 days",
             },
             dry_run=True,  # Always start with dry-run
         )
         
         span.set_attribute("crm.dry_run_success", result.success)
         span.set_attribute("crm.transaction_id", result.transaction_id)
+        span.set_attribute("crm.opportunity_name", opp_name)
         
         if result.success:
             logger.info(
-                f"Lightning DRY-RUN: Would update opportunity",
+                f"Lightning DRY-RUN: Preview successful",
                 extra={
                     "changes_preview": result.changes_applied,
                     "transaction_id": result.transaction_id,

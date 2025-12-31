@@ -9,11 +9,25 @@ Two-agent pattern with LangGraph orchestration:
 
 from .orchestrator import CRMOrchestrator, run_crm_agent
 from .state import CRMState, AgentType, OperationType
+from .cuga import CUGAAgent, get_cuga_agent, CUGAResponse, ReasoningMode
+from .lightning import LightningAgent, get_lightning_agent, LightningPayload, LightningResponse, ActionType
 
 __all__ = [
+    # Orchestrator
     "CRMOrchestrator",
     "run_crm_agent",
     "CRMState",
     "AgentType",
     "OperationType",
+    # CUGA
+    "CUGAAgent",
+    "get_cuga_agent",
+    "CUGAResponse",
+    "ReasoningMode",
+    # Lightning
+    "LightningAgent",
+    "get_lightning_agent",
+    "LightningPayload",
+    "LightningResponse",
+    "ActionType",
 ]

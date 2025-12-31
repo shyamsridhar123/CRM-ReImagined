@@ -64,11 +64,20 @@ class DatabaseTools:
     - Circuit breaker support for resilience
     """
 
+    # Allowed tables to prevent SQL injection
+    ALLOWED_TABLES = frozenset({
+        "users", "accounts", "contacts", "leads", "opportunities",
+        "activities", "touchpoints", "cases", "campaigns", "products",
+        "quotes", "quote_line_items", "teams", "notes", "attachments",
+    })
+
     def __init__(self, db_config: DatabaseConfig):
         self.db_config = db_config
         self._pool: Optional[Pool] = None
         self._error_count: int = 0
         self._circuit_open: bool = False
+        self._circuit_open_time: Optional[float] = None
+        self._circuit_recovery_seconds: float = 30.0
 
     async def initialize(self) -> None:
         """Initialize the connection pool."""
@@ -95,11 +104,18 @@ class DatabaseTools:
     @asynccontextmanager
     async def get_connection(self) -> AsyncGenerator[Connection, None]:
         """Get a connection from the pool."""
+        import time
+        
         if self._pool is None:
             await self.initialize()
         
+        # Check circuit breaker with auto-recovery
         if self._circuit_open:
-            raise ConnectionError("Circuit breaker is open - too many database errors")
+            if self._circuit_open_time and (time.time() - self._circuit_open_time) > self._circuit_recovery_seconds:
+                logger.info("Circuit breaker auto-recovering after timeout")
+                await self.reset_circuit_breaker()
+            else:
+                raise ConnectionError("Circuit breaker is open - too many database errors")
         
         try:
             async with self._pool.acquire() as conn:
@@ -109,14 +125,29 @@ class DatabaseTools:
             self._error_count += 1
             if self._error_count >= get_config().circuit_breaker_threshold:
                 self._circuit_open = True
+                self._circuit_open_time = time.time()
                 logger.error("Circuit breaker opened due to repeated database errors")
             raise
 
     async def reset_circuit_breaker(self) -> None:
         """Reset the circuit breaker."""
         self._circuit_open = False
+        self._circuit_open_time = None
         self._error_count = 0
         logger.info("Circuit breaker reset")
+
+    def _validate_table_name(self, table: str) -> None:
+        """Validate table name to prevent SQL injection."""
+        if table not in self.ALLOWED_TABLES:
+            raise ValueError(f"Invalid table name: {table}. Allowed: {self.ALLOWED_TABLES}")
+
+    def _validate_column_names(self, columns: list[str], entity_type: str) -> None:
+        """Validate column names are alphanumeric with underscores only."""
+        import re
+        pattern = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_]*$')
+        for col in columns:
+            if not pattern.match(col):
+                raise ValueError(f"Invalid column name: {col}")
 
     # ==================== READ OPERATIONS (CUGA) ====================
 
@@ -147,13 +178,22 @@ class DatabaseTools:
         import time
         start_time = time.perf_counter()
         
-        # Build SELECT clause
-        select_cols = ", ".join(columns) if columns else "*"
+        # Validate table name
+        self._validate_table_name(entity_type)
+        
+        # Validate and build SELECT clause
+        if columns:
+            self._validate_column_names(columns, entity_type)
+            select_cols = ", ".join(columns)
+        else:
+            select_cols = "*"
+        
         query = f"SELECT {select_cols} FROM {entity_type}"
         params = []
         
-        # Build WHERE clause
+        # Build WHERE clause with validation
         if filters:
+            self._validate_column_names(list(filters.keys()), entity_type)
             conditions = []
             for i, (col, val) in enumerate(filters.items(), 1):
                 if val is None:
@@ -167,8 +207,9 @@ class DatabaseTools:
             if conditions:
                 query += " WHERE " + " AND ".join(conditions)
         
-        # Add ORDER BY, LIMIT, OFFSET
+        # Add ORDER BY with validation
         if order_by:
+            self._validate_column_names([order_by.lstrip("-")], entity_type)
             query += f" ORDER BY {order_by}"
         query += f" LIMIT {limit} OFFSET {offset}"
         
@@ -272,6 +313,7 @@ class DatabaseTools:
         entity_type: str,
         data: dict[str, Any],
         dry_run: bool = True,
+        conn: Optional[Connection] = None,
     ) -> WriteResult:
         """
         Create a new CRM entity.
@@ -280,6 +322,7 @@ class DatabaseTools:
             entity_type: Table name
             data: Column-value pairs for INSERT
             dry_run: If True, preview without committing
+            conn: Optional existing connection (for transaction reuse)
         
         Returns:
             WriteResult with created entity ID
@@ -289,6 +332,10 @@ class DatabaseTools:
         
         start_time = time.perf_counter()
         transaction_id = f"txn_{uuid.uuid4().hex[:12]}"
+        
+        # Validate table and columns
+        self._validate_table_name(entity_type)
+        self._validate_column_names(list(data.keys()), entity_type)
         
         # Add timestamps
         data = {**data, "created_at": datetime.now(), "updated_at": datetime.now()}
@@ -314,9 +361,17 @@ class DatabaseTools:
                 transaction_id=transaction_id,
             )
         
-        async with self.get_connection() as conn:
-            async with conn.transaction():
-                result = await conn.fetchrow(query, *data.values())
+        async def _execute(c: Connection):
+            return await c.fetchrow(query, *data.values())
+        
+        if conn:
+            # Use existing connection (part of larger transaction)
+            result = await _execute(conn)
+        else:
+            # Create own transaction
+            async with self.get_connection() as new_conn:
+                async with new_conn.transaction():
+                    result = await _execute(new_conn)
         
         execution_time = (time.perf_counter() - start_time) * 1000
         new_id = str(result[id_column])
@@ -339,6 +394,7 @@ class DatabaseTools:
         entity_id: str | UUID,
         changes: dict[str, Any],
         dry_run: bool = True,
+        conn: Optional[Connection] = None,
     ) -> WriteResult:
         """
         Update an existing CRM entity.
@@ -348,16 +404,21 @@ class DatabaseTools:
             entity_id: Primary key value
             changes: Column-value pairs to update
             dry_run: If True, preview without committing
+            conn: Optional existing connection (for transaction reuse)
         
         Returns:
             WriteResult with old/new values
         """
         import time
-        import uuid
+        import uuid as uuid_mod
         
         start_time = time.perf_counter()
-        transaction_id = f"txn_{uuid.uuid4().hex[:12]}"
+        transaction_id = f"txn_{uuid_mod.uuid4().hex[:12]}"
         id_column = self._get_id_column(entity_type)
+        
+        # Validate table and columns
+        self._validate_table_name(entity_type)
+        self._validate_column_names(list(changes.keys()), entity_type)
         
         # Fetch current values first (select-before-update)
         current = await self.fetch_by_id(entity_type, entity_id)
@@ -399,9 +460,17 @@ class DatabaseTools:
             RETURNING {id_column}
         """
         
-        async with self.get_connection() as conn:
-            async with conn.transaction():
-                result = await conn.fetchrow(query, *changes.values(), str(entity_id))
+        async def _execute(c: Connection):
+            return await c.fetchrow(query, *changes.values(), str(entity_id))
+        
+        if conn:
+            # Use existing connection (part of larger transaction)
+            result = await _execute(conn)
+        else:
+            # Create own transaction
+            async with self.get_connection() as new_conn:
+                async with new_conn.transaction():
+                    result = await _execute(new_conn)
         
         execution_time = (time.perf_counter() - start_time) * 1000
         
@@ -466,6 +535,7 @@ class DatabaseTools:
                             entity_type=op["entity"],
                             data=op["data"],
                             dry_run=False,
+                            conn=conn,  # Pass connection to avoid nested transaction
                         )
                         affected_ids.extend(result.affected_ids)
                     elif op["action"] == "update":
@@ -474,6 +544,7 @@ class DatabaseTools:
                             entity_id=op["entity_id"],
                             changes=op["changes"],
                             dry_run=False,
+                            conn=conn,  # Pass connection to avoid nested transaction
                         )
                         affected_ids.extend(result.affected_ids)
         

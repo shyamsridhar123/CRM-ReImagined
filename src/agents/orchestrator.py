@@ -2,25 +2,26 @@
 LangGraph Orchestrator for CRM Agents
 ======================================
 
-Routes requests between CUGA (read) and Lightning (write) agents
-using a state machine graph with conditional edges.
+Routes requests between CUGA (read) and Lightning (write) agents.
+Skills (SKILL.md files) are injected as prompts to guide agent behavior.
 
 Graph Structure:
     START → router → (cuga | lightning) → guardrails → END
-                  ↓
-            disambiguation (if ambiguous)
-                  ↓
-            confirmation (if write)
+
+How it works:
+    1. Router classifies query as read or write
+    2. Selects appropriate skill based on operation + entity
+    3. Injects skill content as system prompt to agent
+    4. Agent uses database tools to execute
+    5. Guardrails validate the response
 """
 
 import logging
 import os
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import AzureChatOpenAI
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
 from dotenv import load_dotenv
 
 from .state import (
@@ -29,12 +30,18 @@ from .state import (
     EntityType,
     OperationType,
     classify_operation,
-    should_use_cuga,
     should_use_lightning,
 )
+from .cuga import get_cuga_agent, CUGAResponse
+from .lightning import get_lightning_agent, LightningPayload, ActionType
+from ..skills.loader import get_skill_for_operation
+from ..utils import run_sync
+from ..config import load_config
 
 load_dotenv()
 logger = logging.getLogger(__name__)
+
+_config = load_config()
 
 
 # =============================================================================
@@ -45,7 +52,7 @@ logger = logging.getLogger(__name__)
 def get_llm() -> AzureChatOpenAI:
     """Get Azure OpenAI LLM instance."""
     return AzureChatOpenAI(
-        azure_deployment=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-5.2-chat"),
+        azure_deployment=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4o"),
         azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
         api_key=os.getenv("AZURE_OPENAI_API_KEY"),
         api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
@@ -60,154 +67,270 @@ def get_llm() -> AzureChatOpenAI:
 
 def router_node(state: CRMState) -> CRMState:
     """
-    Router node - classifies intent and selects agent.
-    
-    Determines whether to route to CUGA (reads) or Lightning (writes)
-    based on the user query.
+    Router node - classifies intent and selects agent + skill.
     """
     logger.info(f"Router: Processing query: {state.user_query[:50]}...")
     
-    # Classify operation and entity
     operation, entity = classify_operation(state.user_query)
-    
     state.operation_type = operation
     state.entity_type = entity
     
-    # Select agent
+    # Select agent and skill
     if should_use_lightning(state):
         state.selected_agent = AgentType.LIGHTNING
-        state.dry_run = True  # Always start with dry-run for writes
+        state.dry_run = True
         state.requires_confirmation = True
     else:
         state.selected_agent = AgentType.CUGA
         state.dry_run = False
         state.requires_confirmation = False
     
+    # Get the appropriate skill
+    op_str = operation.value if operation else "read"
+    entity_str = entity.value if entity else "unknown"
+    skill_name, skill_content = get_skill_for_operation(op_str, entity_str)
+    
     state.execution_steps.append({
         "node": "router",
-        "operation": operation.value if operation else None,
-        "entity": entity.value if entity else None,
-        "selected_agent": state.selected_agent.value if state.selected_agent else None,
+        "operation": op_str,
+        "entity": entity_str,
+        "selected_agent": state.selected_agent.value,
+        "skill": skill_name,
     })
     
-    logger.info(f"Router: Selected {state.selected_agent} for {operation} on {entity}")
+    # Store skill in context for agent nodes
+    state.user_context = state.user_context or {}
+    state.user_context["_skill_name"] = skill_name
+    state.user_context["_skill_content"] = skill_content
     
+    logger.info(f"Router: {state.selected_agent} / skill={skill_name}")
     return state
 
 
 def cuga_node(state: CRMState) -> CRMState:
     """
-    CUGA agent node - handles read operations.
+    CUGA agent - handles READ operations.
     
-    Performs NL queries, summaries, and exploratory analysis.
-    Returns grounded answers with citations.
+    Uses the proper CUGA agent implementation with:
+    - Reasoning modes (fast/balanced/accurate)
+    - Grounded answers with entity citations
+    - PII redaction
+    - Disambiguation handling
     """
-    logger.info(f"CUGA: Processing {state.operation_type} on {state.entity_type}")
+    logger.info(f"CUGA: {state.operation_type} on {state.entity_type}")
     
-    llm = get_llm()
+    # Get CUGA agent
+    cuga = get_cuga_agent()
     
-    system_prompt = """You are CUGA, a CRM assistant specialized in read operations.
-Your role is to:
-1. Answer questions about CRM data (accounts, contacts, opportunities, etc.)
-2. Provide summaries and insights
-3. Search and filter data based on user criteria
-
-Guidelines:
-- Always cite the entity IDs you reference
-- If a query is ambiguous (e.g., "Acme" could match multiple accounts), ask for clarification
-- Redact sensitive PII (emails, phones) by masking them: j***@e***.com, ***-***-1234
-- Be concise and factual
-
-Entity types: accounts, contacts, leads, opportunities, quotes, activities, cases, campaigns
-"""
-    
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=state.user_query),
-    ]
-    
-    # Add context if available
+    # Build entity hints from context
+    entity_hints = {}
     if state.user_context:
-        context_str = f"\nContext: {state.user_context}"
-        messages.append(HumanMessage(content=context_str))
+        if state.user_context.get("account_id"):
+            entity_hints["account_id"] = state.user_context["account_id"]
+        if state.user_context.get("account_name"):
+            entity_hints["account_name"] = state.user_context["account_name"]
     
-    response = llm.invoke(messages)
+    # Determine allowed tables based on entity type
+    allowed_tables = None
+    if state.entity_type:
+        table_map = {
+            EntityType.ACCOUNT: ["accounts", "contacts", "opportunities"],
+            EntityType.CONTACT: ["contacts", "accounts"],
+            EntityType.OPPORTUNITY: ["opportunities", "accounts", "quotes"],
+            EntityType.LEAD: ["leads", "touchpoints"],
+            EntityType.QUOTE: ["quotes", "quote_line_items", "opportunities"],
+            EntityType.ACTIVITY: ["activities", "accounts", "contacts"],
+        }
+        allowed_tables = table_map.get(state.entity_type)
     
-    state.agent_response = response.content
+    # Execute CUGA query
+    try:
+        # Get skill content for agent context
+        skill_content = state.user_context.get("_skill_content", "") if state.user_context else ""
+        
+        response: CUGAResponse = run_sync(
+            cuga.process(
+                query=state.user_query,
+                entity_hints=entity_hints,
+                allowed_tables=allowed_tables,
+                skill_prompt=skill_content,
+            )
+        )
+        
+        # Store response
+        state.agent_response = response.grounded_answer
+        
+        # Handle disambiguation
+        if response.disambiguation_needed:
+            state.execution_steps.append({
+                "node": "cuga",
+                "status": "disambiguation_needed",
+                "options": response.disambiguation_options,
+            })
+        else:
+            state.execution_steps.append({
+                "node": "cuga",
+                "status": "success",
+                "cited_entities": [e.to_dict() for e in response.cited_entities],
+                "confidence": response.confidence,
+                "sql": response.sql_executed,
+            })
+        
+        # Store proposed actions for potential Lightning handoff
+        if response.proposed_actions:
+            state.user_context = state.user_context or {}
+            state.user_context["proposed_actions"] = [
+                a.to_dict() for a in response.proposed_actions
+            ]
+        
+    except Exception as e:
+        logger.error(f"CUGA error: {e}")
+        state.agent_response = f"Error processing query: {str(e)}"
+        state.execution_steps.append({
+            "node": "cuga",
+            "status": "error",
+            "error": str(e),
+        })
+    
+    # Guardrails
     state.guardrails_applied.append("pii_redacted")
     state.pii_redacted = True
-    
-    state.execution_steps.append({
-        "node": "cuga",
-        "operation": state.operation_type.value if state.operation_type else None,
-        "response_length": len(state.agent_response),
-    })
-    
-    logger.info(f"CUGA: Generated response ({len(state.agent_response)} chars)")
     
     return state
 
 
 def lightning_node(state: CRMState) -> CRMState:
     """
-    Lightning agent node - handles write operations.
+    Lightning agent - handles WRITE operations.
     
-    Performs validated mutations with dry-run preview and confirmation.
-    Enforces stage transitions, FK validation, and enum checks.
+    Uses the proper Lightning agent implementation with:
+    - Dry-run preview before execution
+    - Validation (FK, enum, range, stage transitions)
+    - User confirmation required
+    - Atomic transactions with rollback
     """
-    logger.info(f"Lightning: Processing {state.operation_type} on {state.entity_type}")
+    # Handle both dict and CRMState (LangGraph serializes to dict)
+    if isinstance(state, dict):
+        operation_type = state.get("operation_type")
+        entity_type = state.get("entity_type")
+        user_query = state.get("user_query", "")
+        user_context = state.get("user_context", {})
+    else:
+        operation_type = state.operation_type.value if hasattr(state.operation_type, 'value') else state.operation_type
+        entity_type = state.entity_type.value if hasattr(state.entity_type, 'value') else state.entity_type
+        user_query = state.user_query
+        user_context = state.user_context or {}
     
-    llm = get_llm()
+    logger.info(f"Lightning: {operation_type} on {entity_type}")
     
-    system_prompt = """You are Agent Lightning, a CRM assistant specialized in write operations.
-Your role is to:
-1. Create, update, or delete CRM records
-2. Validate all changes before applying (FK checks, enum validation, stage transitions)
-3. Always show a dry-run preview before executing
-
-Guidelines:
-- ALWAYS show what will change before making any modifications
-- Require explicit confirmation for any write operation
-- Validate stage transitions (e.g., opportunity stages must follow: qualification → discovery → proposal → negotiation → closed)
-- Check that referenced accounts/contacts exist before creating related records
-- For bulk operations, show the count and request confirmation
-
-Response format for writes:
-1. Show the proposed changes (dry-run preview)
-2. List any validation warnings
-3. Ask for confirmation: "Do you want to proceed with these changes?"
-"""
+    # Get Lightning agent
+    lightning = get_lightning_agent()
     
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=state.user_query),
-    ]
-    
-    # Add context if available
-    if state.user_context:
-        context_str = f"\nContext: {state.user_context}"
-        messages.append(HumanMessage(content=context_str))
-    
-    response = llm.invoke(messages)
-    
-    state.agent_response = response.content
-    state.guardrails_applied.extend(["dry_run_shown", "confirmation_requested"])
-    
-    # Set dry-run preview (simulated)
-    state.dry_run_preview = {
-        "operation": state.operation_type.value if state.operation_type else None,
-        "entity": state.entity_type.value if state.entity_type else None,
-        "changes": "Pending confirmation",
+    # Map operation type to action type
+    action_map = {
+        "create": ActionType.CREATE,
+        "update": ActionType.UPDATE,
+        "delete": ActionType.DELETE,
+        "convert": ActionType.CONVERT,
+        OperationType.CREATE: ActionType.CREATE,
+        OperationType.UPDATE: ActionType.UPDATE,
+        OperationType.DELETE: ActionType.DELETE,
+        OperationType.CONVERT: ActionType.CONVERT,
     }
     
-    state.execution_steps.append({
-        "node": "lightning",
-        "operation": state.operation_type.value if state.operation_type else None,
-        "dry_run": state.dry_run,
-        "requires_confirmation": state.requires_confirmation,
-    })
+    action = action_map.get(operation_type, ActionType.UPDATE)
     
-    logger.info(f"Lightning: Generated dry-run preview")
+    # Check if this is a lead conversion
+    if entity_type in ("lead", EntityType.LEAD) and "convert" in user_query.lower():
+        action = ActionType.CONVERT
+    
+    # Get target_id from context if provided
+    target_id = user_context.get("entity_id") or user_context.get("target_id") if user_context else None
+    
+    # Build payload from query
+    entity_str = entity_type if isinstance(entity_type, str) else (entity_type.value if entity_type else None)
+    payload = lightning.parse_query(
+        query=user_query,
+        entity_type=entity_str,
+    )
+    
+    if not payload:
+        # Fallback: create basic payload with target_id from context
+        payload = LightningPayload(
+            action=action,
+            entity=entity_str or "unknown",
+            target_id=target_id,
+            changes=user_context or {},
+            validation={"dry_run": True, "require_confirmation": True},
+        )
+    elif not payload.target_id and target_id:
+        # Inject target_id from context if not parsed
+        payload.target_id = target_id
+    
+    # Check if user has already confirmed
+    user_confirmed = user_context.get("user_confirmed", False) if user_context else False
+    
+    # Get skill content for agent context
+    skill_content = user_context.get("_skill_content", "") if user_context else ""
+    
+    # Execute Lightning operation
+    try:
+        response = run_sync(
+            lightning.execute(payload, user_confirmed=user_confirmed, skill_prompt=skill_content)
+        )
+        
+        # Update state (handle both dict and object)
+        if isinstance(state, dict):
+            state["agent_response"] = response.format_response()
+            state["validation_passed"] = response.validation_passed
+            state["validation_errors"] = response.validation_errors
+            state.setdefault("execution_steps", []).append({
+                "node": "lightning",
+                "status": response.status.value,
+                "action": response.action,
+                "entity": response.entity,
+                "affected_ids": response.affected_ids,
+                "awaiting_confirmation": response.awaiting_confirmation,
+            })
+            if response.would_affect:
+                state["dry_run_preview"] = response.would_affect
+            state.setdefault("guardrails_applied", []).extend(["dry_run_shown", "confirmation_requested", "validation_checked"])
+            state["requires_confirmation"] = True
+        else:
+            state.agent_response = response.format_response()
+            state.validation_passed = response.validation_passed
+            state.validation_errors = response.validation_errors
+            state.execution_steps.append({
+                "node": "lightning",
+                "status": response.status.value,
+                "action": response.action,
+                "entity": response.entity,
+                "affected_ids": response.affected_ids,
+                "awaiting_confirmation": response.awaiting_confirmation,
+            })
+            if response.would_affect:
+                state.dry_run_preview = response.would_affect
+            state.guardrails_applied.extend(["dry_run_shown", "confirmation_requested", "validation_checked"])
+            state.requires_confirmation = True
+        
+    except Exception as e:
+        logger.error(f"Lightning error: {e}")
+        if isinstance(state, dict):
+            state["agent_response"] = f"Error processing write operation: {str(e)}"
+            state["validation_passed"] = False
+            state.setdefault("execution_steps", []).append({
+                "node": "lightning",
+                "status": "error",
+                "error": str(e),
+            })
+        else:
+            state.agent_response = f"Error processing write operation: {str(e)}"
+            state.validation_passed = False
+            state.execution_steps.append({
+                "node": "lightning",
+                "status": "error",
+                "error": str(e),
+            })
     
     return state
 
@@ -354,6 +477,19 @@ def run_crm_agent(query: str, context: dict[str, Any] = None) -> dict[str, Any]:
     """
     orchestrator = CRMOrchestrator()
     state = orchestrator.process(query, context)
+    
+    # LangGraph returns a dict, not CRMState object
+    if isinstance(state, dict):
+        return {
+            "query": state.get("user_query", query),
+            "agent": state.get("selected_agent"),
+            "operation": state.get("operation_type"),
+            "entity": state.get("entity_type"),
+            "response": state.get("agent_response"),
+            "guardrails": state.get("guardrails_applied", []),
+            "validation_passed": state.get("validation_passed"),
+            "execution_steps": state.get("execution_steps", []),
+        }
     
     return {
         "query": state.user_query,

@@ -6,11 +6,10 @@ Defines the state schema for LangGraph orchestration.
 State flows through the graph as agents process requests.
 """
 
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AgentType(str, Enum):
@@ -55,17 +54,17 @@ class CRMState(BaseModel):
     
     # Input
     user_query: str
-    user_context: dict[str, Any] = field(default_factory=dict)
+    user_context: dict[str, Any] = Field(default_factory=dict)
     
     # Routing decision
     selected_agent: Optional[AgentType] = None
     operation_type: Optional[OperationType] = None
     entity_type: Optional[EntityType] = None
-    entity_ids: list[str] = field(default_factory=list)
+    entity_ids: list[str] = Field(default_factory=list)
     
     # Processing state
     is_ambiguous: bool = False
-    disambiguation_options: list[str] = field(default_factory=list)
+    disambiguation_options: list[str] = Field(default_factory=list)
     requires_confirmation: bool = False
     user_confirmed: bool = False
     
@@ -73,21 +72,21 @@ class CRMState(BaseModel):
     dry_run: bool = True
     dry_run_preview: Optional[dict[str, Any]] = None
     validation_passed: bool = False
-    validation_errors: list[str] = field(default_factory=list)
+    validation_errors: list[str] = Field(default_factory=list)
     
     # Results
     query_result: Optional[dict[str, Any]] = None
     write_result: Optional[dict[str, Any]] = None
     agent_response: str = ""
-    citations: list[dict[str, Any]] = field(default_factory=list)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
     
     # Guardrails
-    guardrails_applied: list[str] = field(default_factory=list)
+    guardrails_applied: list[str] = Field(default_factory=list)
     pii_redacted: bool = False
     
     # Tracing
     trace_id: Optional[str] = None
-    execution_steps: list[dict[str, Any]] = field(default_factory=list)
+    execution_steps: list[dict[str, Any]] = Field(default_factory=list)
     
     # Error handling
     error: Optional[str] = None

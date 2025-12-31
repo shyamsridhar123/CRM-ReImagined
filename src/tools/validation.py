@@ -426,7 +426,7 @@ class ValidationEngine:
             if field in changes and changes[field] is not None:
                 fk_value = changes[field]
                 try:
-                    exists = await self.db.validate_fk_exists(ref_table, fk_value)
+                    exists = await self.db.check_fk_exists(ref_table, fk_value)
                     if not exists:
                         result.add_error(
                             f"Referenced {field} '{fk_value}' does not exist in {ref_table}",
