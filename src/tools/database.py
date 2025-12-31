@@ -18,6 +18,7 @@ import asyncpg
 from asyncpg import Pool, Connection
 
 from ..config import get_config, DatabaseConfig
+from ..resilience import CircuitBreaker, CircuitBreakerError
 from ..observability.tracing import trace_crm_operation, trace_db_operation
 from ..observability.spans import (
     CRMSpanAttributes,
@@ -74,10 +75,14 @@ class DatabaseTools:
     def __init__(self, db_config: DatabaseConfig):
         self.db_config = db_config
         self._pool: Optional[Pool] = None
-        self._error_count: int = 0
-        self._circuit_open: bool = False
-        self._circuit_open_time: Optional[float] = None
-        self._circuit_recovery_seconds: float = 30.0
+        
+        # Initialize circuit breaker
+        config = get_config()
+        self._circuit_breaker = CircuitBreaker(
+            failure_threshold=config.circuit_breaker_threshold,
+            recovery_seconds=30.0,
+            name="database",
+        )
 
     async def initialize(self) -> None:
         """Initialize the connection pool."""
@@ -103,38 +108,20 @@ class DatabaseTools:
 
     @asynccontextmanager
     async def get_connection(self) -> AsyncGenerator[Connection, None]:
-        """Get a connection from the pool."""
-        import time
-        
+        """Get a connection from the pool with circuit breaker protection."""
         if self._pool is None:
             await self.initialize()
         
-        # Check circuit breaker with auto-recovery
-        if self._circuit_open:
-            if self._circuit_open_time and (time.time() - self._circuit_open_time) > self._circuit_recovery_seconds:
-                logger.info("Circuit breaker auto-recovering after timeout")
-                await self.reset_circuit_breaker()
-            else:
-                raise ConnectionError("Circuit breaker is open - too many database errors")
-        
         try:
-            async with self._pool.acquire() as conn:
-                yield conn
-                self._error_count = 0  # Reset on success
-        except Exception as e:
-            self._error_count += 1
-            if self._error_count >= get_config().circuit_breaker_threshold:
-                self._circuit_open = True
-                self._circuit_open_time = time.time()
-                logger.error("Circuit breaker opened due to repeated database errors")
-            raise
+            with self._circuit_breaker.protect():
+                async with self._pool.acquire() as conn:
+                    yield conn
+        except CircuitBreakerError:
+            raise ConnectionError("Circuit breaker is open - too many database errors")
 
     async def reset_circuit_breaker(self) -> None:
         """Reset the circuit breaker."""
-        self._circuit_open = False
-        self._circuit_open_time = None
-        self._error_count = 0
-        logger.info("Circuit breaker reset")
+        self._circuit_breaker.reset()
 
     def _validate_table_name(self, table: str) -> None:
         """Validate table name to prevent SQL injection."""
