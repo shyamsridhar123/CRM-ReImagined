@@ -29,34 +29,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
-
-
-def pluralize_entity(entity: str) -> str:
-    """Convert singular entity name to plural table name."""
-    if not entity:
-        return entity
-    
-    # Handle irregular plurals
-    irregular = {
-        "opportunity": "opportunities",
-        "activity": "activities",
-        "company": "companies",
-        "category": "categories",
-    }
-    
-    if entity.lower() in irregular:
-        return irregular[entity.lower()]
-    
-    # Standard pluralization
-    if entity.endswith("s"):
-        return entity  # Already plural
-    
-    return entity + "s"
 from uuid import uuid4
 
 from ..tools.database import get_db_tools, WriteResult
 from ..tools.validation import get_validation_engine, ValidationResult, LEAD_CONVERSION_ALLOWED
-from ..config import load_config
+from ..config import get_config
+from ..utils import pluralize_entity
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +227,7 @@ class LightningAgent:
     """
     
     def __init__(self):
-        self._config = load_config()
+        self._config = get_config()
         self._db = None
         self._validation = None
     
